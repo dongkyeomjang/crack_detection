@@ -1,75 +1,108 @@
-# Crack Detection (Binary) — Drone-based Building Inspection
+# Crack Detection — 3DGS (PLY) Pair-based Change Detection
 
-Binary image classifier that decides whether a surface image contains a
-**crack (1)** or **no crack (0)**. Built for drone-based building inspection,
-but works with any standard RGB camera image.
+Detects newly formed cracks on an object by comparing two **3D Gaussian
+Splatting reconstructions (`.ply`)** of it taken at different times (t0, t1).
+The system input is a pair of PLY files, not camera photos: both models are
+registered, rendered from the same virtual cameras, and each rendered
+(t0, t1) image pair is scored by a Siamese change-detection network.
 
-The model uses a **MobileNetV3-Small** backbone (ImageNet-pretrained, via
-`torchvision`) with a small custom binary head. It is lightweight enough to run
-**inference on CPU** — no GPU required.
+The network uses a shared **MobileNetV3-Small** backbone (ImageNet-pretrained,
+via `torchvision`) and is lightweight enough to run **on CPU** — no GPU
+required.
+
+The repository contains three stages that build on each other:
+
+| Stage | Input | What it does | Section |
+|-------|-------|--------------|---------|
+| Single-image baseline | one RGB image | crack / no-crack classifier (the original starting point) | 1–5 |
+| Pair model | rendered or photographed (t0, t1) image pair | change detection with a spatial-difference Siamese head | 6 |
+| **PLY pipeline (current)** | two 3DGS `.ply` files | registration → rendering → pair model → verdict + 3D location | 7 |
 
 ---
 
 ## Architecture Overview
 
 ```
-            Input RGB image (jpg / png)
+        Input: 3DGS model t0 (.ply)      3DGS model t1 (.ply)
+                       │                          │
+                       ▼                          ▼
+   ┌───────────────────────────────────────────────────────┐
+   │ Registration                                           │
+   │  surface Gaussians -> ICP aligns t1 to t0 coordinates   │
+   └───────────────────────────────────────────────────────┘
                        │
                        ▼
-   ┌───────────────────────────────────────────┐
-   │ Pre-processing                             │
-   │  1. Resize -> 224 x 224                     │
-   │  2. Normalize pixels 0..255 -> 0.0..1.0     │
-   │  3. (train only) random h-flip +            │
-   │     random brightness/contrast              │
-   └───────────────────────────────────────────┘
-                       │  tensor (3, 224, 224)
-                       ▼
-   ┌───────────────────────────────────────────┐
-   │ Backbone: MobileNetV3-Small (pretrained)   │
-   │  features + global average pool             │
-   │  (original 1000-class head removed)         │
-   └───────────────────────────────────────────┘
-                       │  feature vector (576)
-                       ▼
-   ┌───────────────────────────────────────────┐
-   │ Classification head                        │
-   │   FC(576 -> 256)                            │
-   │   ReLU                                      │
-   │   Dropout(0.3)                              │
-   │   FC(256 -> 1)                              │
-   │   Sigmoid                                   │
-   └───────────────────────────────────────────┘
-                       │  probability p in [0, 1]
-                       ▼
-   ┌───────────────────────────────────────────┐
-   │ Decision: p >= 0.5  ->  crack (1)           │
-   │           p <  0.5  ->  no_crack (0)        │
-   └───────────────────────────────────────────┘
+   ┌───────────────────────────────────────────────────────┐
+   │ Fixed inspection camera set                            │
+   │  farthest-point sampling -> K surface patches (K = 96)  │
+   │  camera on each patch's outward normal, occlusion check │
+   └───────────────────────────────────────────────────────┘
                        │
                        ▼
-        Output: binary label + probability score
+   ┌───────────────────────────────────────────────────────┐
+   │ Rendering (numpy CPU splat renderer)                   │
+   │  same camera renders t0 and t1 -> K RGB image pairs     │
+   └───────────────────────────────────────────────────────┘
+                       │  K x (t0, t1) images, resized, pixels 0..1
+                       ▼
+   ┌───────────────────────────────────────────────────────┐
+   │ Pair model: shared MobileNetV3-Small backbone          │
+   │  multi-scale taps (28x28, 14x14, 7x7)                   │
+   │  shift-tolerant |f_t1 - f_t0| -> change logit map       │
+   │  Top-k spatial pooling -> p_k (crack probability)       │
+   └───────────────────────────────────────────────────────┘
+                       │  per-view probability + change heatmap
+                       ▼
+   ┌───────────────────────────────────────────────────────┐
+   │ Decision                                               │
+   │  scene score = max_k p_k, compared with the calibrated  │
+   │  threshold; heatmap peak of the top view is             │
+   │  back-projected through depth to a 3D crack location    │
+   └───────────────────────────────────────────────────────┘
+                       │
+                       ▼
+     Output: crack verdict + scene score + 3D location (JSON)
 ```
+
+Training pairs for the pair model are also generated from PLY: the Gaussians
+themselves are deformed to insert a crack, and the model is rendered before
+and after from the same camera (`docs/GS_CRACK_SYNTH.md`).
 
 ### Project layout
 
 ```
 crack_detection/
-├── data/                      # built by scripts/download_data.py
-│   ├── train/{crack,no_crack}/
-│   ├── val/{crack,no_crack}/
-│   └── test/{crack,no_crack}/ # extra held-out set (when available)
+├── data/                          # not tracked in git
+│   ├── ply/                       # input 3DGS models (.ply)
+│   ├── pairs_*/                   # image-pair datasets + manifest.csv
+│   └── {train,val,test}/{crack,no_crack}/   # single-image baseline data
 ├── src/
-│   ├── dataset.py             # CrackDataset + transforms
-│   ├── model.py               # CrackDetector (MobileNetV3-Small + head)
-│   ├── train.py               # training loop, early stopping, logging
-│   ├── evaluate.py            # metrics + confusion-matrix plot
-│   └── inference.py           # single-image prediction
+│   ├── gs_crack.py                # PLY I/O, CPU splat renderer, crack synthesis
+│   ├── ply_pair_detector.py       # PLY pair -> registration -> render -> pair model
+│   ├── ply_change.py              # ICP registration, direct Gaussian/voxel comparison
+│   ├── siamese_model.py           # pair models (gap / spatial)
+│   ├── pair_dataset.py            # pair manifest dataset + paired transforms
+│   ├── train_pair.py              # pair training (warm-up + fine-tuning)
+│   ├── evaluate_pair.py           # pair metrics, threshold calibration
+│   ├── inference_pair.py          # image-pair prediction
+│   ├── dataset.py, model.py       # single-image baseline: data + model
+│   └── train.py, evaluate.py, inference.py   # single-image baseline
 ├── scripts/
-│   └── download_data.py       # dataset download / organisation
-├── checkpoints/               # saved model checkpoints (best.pth)
-├── logs/                      # per-epoch CSV + confusion-matrix PNG
-├── requirements.txt           # pinned dependencies
+│   ├── detect_ply_pair.py         # main entry: two PLY files -> verdict + 3D location
+│   ├── eval_ply_pair.py           # synthetic benchmark of the PLY pair detector
+│   ├── eval_ply_change.py         # benchmark of direct PLY comparison
+│   ├── make_gs_crack_pairs.py     # pair dataset from a PLY (Gaussian deformation)
+│   ├── make_synthetic_pairs.py    # 2D synthetic pairs from single images
+│   ├── make_pagoda_pairs.py       # manifest from before/after photos
+│   ├── convert_multitemporal_pairs.py   # Zenodo multi-temporal set -> pairs
+│   ├── visualize_pair_change.py   # t0 / t1 / change heatmap figure
+│   ├── visualize_predictions.py   # single-image prediction grid
+│   └── download_data.py           # single-image dataset download
+├── docs/                          # GS_CRACK_SYNTH, PAGODA_PAIR_PROTOCOL, CODE_STRUCTURE
+├── checkpoints/                   # model checkpoints (*.pth, not tracked in git)
+├── logs/                          # metrics, figures (not tracked in git)
+├── app.py                         # Streamlit demo (single-image baseline)
+├── requirements.txt               # pinned dependencies
 └── README.md
 ```
 
@@ -407,6 +440,62 @@ python src/evaluate_pair.py --manifest data/pairs_real/test/manifest.csv \
 재현율" 지점을 함께 보고한다. 안전 점검 운용에서는 F1 최적점보다 이쪽이
 기준이 되는 경우가 많다.
 
+## 7. PLY pair detection (3DGS 모델 쌍 기반 크랙 탐지)
+
+현재 파이프라인의 입력은 사진이 아니라 **같은 물체를 두 시점에 재구성한 3DGS
+모델(`.ply`) 두 개**다. 6절의 쌍 모델은 그대로 쓰고, 그 앞에 "PLY를 사진 쌍으로
+바꾸는" 단계를 둔다.
+
+```bash
+python scripts/detect_ply_pair.py --t0 before.ply --t1 after.ply \
+    --checkpoint checkpoints/best_pair_realgs.pth \
+    --out logs/ply_pair_result.json --montage logs/ply_pair_montage.png
+```
+
+1. 두 PLY에서 표면 가우시안을 추려 ICP로 t1을 t0 좌표계에 정합한다
+   (`--no_register`로 생략 가능).
+2. t0 표면을 최원점 샘플링으로 `--k_views`(기본 96)개 패치로 덮고, 패치마다
+   바깥 법선 방향 `--dist` 거리에 **고정 검사 카메라**를 둔다.
+3. 카메라마다 t0/t1을 렌더링해 쌍 모델에 넣는다 → 뷰별 확률과 변화 히트맵.
+4. 장면 점수 = 뷰 확률의 최대값. 최고 뷰의 히트맵 피크를 depth로 역투영해
+   균열의 3D 위치를 낸다.
+
+결과 JSON에는 장면 점수, 임계값, 판정, 상위 뷰별 확률과 히트맵 피크 3D 좌표가
+들어간다. `--montage`는 상위 뷰의 t0 / t1 / 히트맵 피크 그림을 저장한다.
+
+가우시안을 직접 비교하지 않고 렌더링을 거치는 이유: 3DGS에는 표면 뒤에 가려진
+어두운 가우시안이 어디에나 있어서 가우시안·복셀 단위 밝기 비교는 잡음이 균열
+신호보다 크다(`src/ply_change.py`, `scripts/eval_ply_change.py` 실험). 렌더링이
+가시성을 해결해 준다.
+
+### 학습 데이터도 PLY에서 만든다
+
+```bash
+python scripts/make_gs_crack_pairs.py --ply data/ply/M60_test03_th07.ply \
+    --split train --num_pairs 600 --out_dir data/pairs_gs/train --save_mask
+```
+
+가우시안 자체를 변형해 균열을 넣고(`insert` / `displace` / `combo`), 같은
+카메라로 변형 전·후를 렌더링해 "같은 화각, 균열만 다른" 쌍을 만든다. 분할은
+표면 위치 기준 공간 분할이라 같은 부위가 학습과 평가에 함께 들어가지 않는다.
+
+### 결과 요약
+
+| 평가 | 결과 |
+|------|------|
+| 석탑 PLY 합성 균열 test (`best_pair_all.pth`) | AP 0.995 |
+| M60 PLY 합성 균열 test (`best_pair_all.pth`) | AP 0.868 |
+| 실측 시계열 test (`best_pair_all.pth`) | AP 0.845 |
+| PLY 쌍 직접 입력 벤치마크 (모의 재구성 차이, 16쌍) | AP 0.83 |
+
+PLY 쌍 직접 입력에서는 재구성 간 질감 차이가 오탐으로 이어지는 부분이 남은
+과제다. 실험 설계, 세부 수치, 다음 단계는 `docs/GS_CRACK_SYNTH.md` 참고.
+
+```bash
+# PLY 쌍 탐지기 합성 벤치마크
+python scripts/eval_ply_pair.py --num_pairs 20 --levels light,heavy --workers 6
+```
+
 ## Extra: visualise sample predictions
 
 Render a grid of validation images with predicted label/probability
@@ -417,7 +506,7 @@ python scripts/visualize_predictions.py --data_dir data/val \
     --checkpoint checkpoints/best.pth --num 6 --output logs/sample_predictions.png
 ```
 
-## Verified Results
+## Verified Results (single-image baseline)
 
 End-to-end run confirmed on the Surface Crack Detection dataset (CPU, frozen
 backbone, head-only training, `--limit_per_class 2000`, 8 epochs):
@@ -462,4 +551,3 @@ to fine-tune) pushes accuracy higher still.
   [jaeheonk817/project-6__surface-crack-detection](https://github.com/jaeheonk817/project-6__surface-crack-detection)
   (Keras/TensorFlow); here the backbone is replaced with MobileNetV3-Small and
   the stack is reimplemented in **PyTorch**.
-```
