@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Data (large; regenerate with scripts/download_data.py)
+data/
+
+# Training artifacts
+checkpoints/*.pth
+logs/*
+
+# Keep placeholder dirs
+!checkpoints/.gitkeep
+!logs/.gitkeep
+
+# OS
+.DS_Store
+
+# Claude Code
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.mcp.json
+
+# Meeting decks
+*.pptx

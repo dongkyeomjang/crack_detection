@@ -1,0 +1,11 @@
+# Crack detection - pinned dependencies (verified on Python 3.13, macOS arm64).
+# Install: pip install -r requirements.txt
+torch==2.12.0
+torchvision==0.27.0
+numpy==2.4.6
+scikit-learn==1.8.0
+matplotlib==3.10.9
+tqdm==4.67.3
+pillow==12.2.0
+kagglehub==1.0.1
+streamlit==1.57.0
